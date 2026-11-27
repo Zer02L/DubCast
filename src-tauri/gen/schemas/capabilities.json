@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Capabilities restricted strictly to DubCast chrome and studio webviews; browser webview is isolated.","local":true,"webviews":["topbar","studio"],"permissions":["core:default","core:event:default","opener:default","dialog:default"]}}

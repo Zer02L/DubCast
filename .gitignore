@@ -1,0 +1,12 @@
+# Build outputs — never copy these into the Nix flake source
+node_modules/
+dist/
+src-tauri/target/
+target/
+*.tsbuildinfo
+
+# Local environment / editor
+.env
+.env.*
+.DS_Store
+*.log

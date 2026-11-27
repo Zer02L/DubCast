@@ -1,0 +1,8 @@
+# Keep Cargo artifacts outside the flake source tree. A `path:` flake copies
+# every file under the project into /nix/store, so with target/ inside the
+# project every `nix develop` re-copied multiple gigabytes of object files.
+[build]
+target-dir = "../dubcast-target"
+
+[net]
+retry = 3
