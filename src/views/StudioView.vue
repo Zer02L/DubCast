@@ -326,7 +326,7 @@ onUnmounted(() => {
 
   <aside
     v-else
-    class="h-full w-full bg-panel border-l border-subtle flex flex-col min-h-0"
+    class="h-full w-full bg-panel border-l border-subtle flex flex-col min-h-0 overflow-hidden"
   >
     <!-- Compact Collapsible Project Header Strip -->
     <div class="shrink-0 border-b border-subtle bg-canvas">

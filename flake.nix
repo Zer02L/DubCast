@@ -58,6 +58,12 @@
             gst-plugins-ugly
             gst-libav
           ]);
+          xdgDataDirs = pkgs.lib.concatStringsSep ":" [
+            "${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}"
+            "${pkgs.gtk3}/share/gsettings-schemas/${pkgs.gtk3.name}"
+            "${pkgs.hicolor-icon-theme}/share"
+            "${pkgs.adwaita-icon-theme}/share"
+          ];
         in
         {
           default = pkgs.mkShell {
@@ -77,7 +83,11 @@
               ffmpeg
             ];
 
-            buildInputs = libraries;
+            buildInputs = libraries ++ [
+              pkgs.gsettings-desktop-schemas
+              pkgs.hicolor-icon-theme
+              pkgs.adwaita-icon-theme
+            ];
 
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath libraries;
@@ -88,6 +98,8 @@
 
             shellHook = ''
               export GIO_EXTRA_MODULES="${pkgs.glib-networking}/lib/gio/modules''${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
+              export XDG_DATA_DIRS="${xdgDataDirs}''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+              export GST_PLUGIN_FEATURE_RANK="''${GST_PLUGIN_FEATURE_RANK:-nvh264dec:NONE,nvh265dec:NONE,nvav1dec:NONE,nvvp8dec:NONE,nvvp9dec:NONE,nvmpeg2videodec:NONE,nvmpeg4videodec:NONE,nvmpegvideodec:NONE,nvjpegdec:NONE}"
             '';
           };
         });

@@ -1,3 +1,4 @@
+mod linux_layout;
 mod tabs;
 mod webkit_filter;
 
@@ -6,6 +7,7 @@ pub use self::tabs::{
     switch_tab,
 };
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +16,7 @@ use tauri::window::WindowBuilder;
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, Url, WebviewUrl, WindowEvent};
 use crate::state::{AppState, LayoutMode};
 use self::tabs::{normalize_url, record_navigation};
-use self::webkit_filter::apply_webkit_content_filter;
+use self::webkit_filter::{apply_webkit_content_filter, install_web_process_recovery};
 
 pub const TOPBAR_HEIGHT: f64 = 68.0;
 
@@ -53,7 +55,7 @@ pub fn setup_browser_window(app: &AppHandle, state: Arc<AppState>) -> Result<(),
         .try_read()
         .map(|l| *l)
         .unwrap_or(LayoutMode::Split);
-    let (topbar_rect, _browser_rect, studio_rect) = compute_bounds(layout, init_w, init_h);
+    let (topbar_rect, browser_rect, studio_rect) = compute_bounds(layout, init_w, init_h);
 
     let window = WindowBuilder::new(app, "main")
         .title("DubCast — Браузер для озвучки аниме")
@@ -79,14 +81,22 @@ pub fn setup_browser_window(app: &AppHandle, state: Arc<AppState>) -> Result<(),
         )
         .map_err(|e| format!("failed to add studio webview: {e}"))?;
 
+    linux_layout::apply_linux_layout(app, topbar_rect, browser_rect, studio_rect);
+
     let app_resize = app.clone();
     let state_resize = Arc::clone(&state);
+    let resize_seq = Arc::new(AtomicU64::new(0));
     window.on_window_event(move |event| {
         if let WindowEvent::Resized(_) = event {
+            let seq = resize_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let seq_ref = Arc::clone(&resize_seq);
             let app_c = app_resize.clone();
             let state_c = Arc::clone(&state_resize);
             tauri::async_runtime::spawn(async move {
-                apply_layout(&app_c, &state_c).await;
+                tokio::time::sleep(Duration::from_millis(32)).await;
+                if seq_ref.load(Ordering::Relaxed) == seq {
+                    apply_layout(&app_c, &state_c).await;
+                }
             });
         }
     });
@@ -150,7 +160,7 @@ fn create_browser_webview(
         .try_read()
         .map(|l| *l)
         .unwrap_or(LayoutMode::Split);
-    let (_, browser_rect, _) =
+    let (topbar_rect, browser_rect, studio_rect) =
         compute_bounds(layout, phys.width as f64 / scale, phys.height as f64 / scale);
 
     let app_nav = app.clone();
@@ -230,6 +240,8 @@ fn create_browser_webview(
         .map_err(|e| format!("failed to add browser child webview: {e}"))?;
 
     apply_webkit_content_filter(&webview, webkit_json);
+    install_web_process_recovery(&webview);
+    linux_layout::apply_linux_layout(app, topbar_rect, browser_rect, studio_rect);
     Ok(())
 }
 
@@ -245,18 +257,26 @@ pub async fn apply_layout(app: &AppHandle, state: &AppState) {
     let (topbar_r, browser_r, studio_r) =
         compute_bounds(layout, phys.width as f64 / scale, phys.height as f64 / scale);
 
-    let app_c = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(wv) = app_c.get_webview("topbar") {
-            let _ = wv.set_bounds(topbar_r);
-        }
-        if let Some(wv) = app_c.get_webview("browser") {
-            let _ = wv.set_bounds(browser_r);
-        }
-        if let Some(wv) = app_c.get_webview("studio") {
-            let _ = wv.set_bounds(studio_r);
-        }
-    });
+    #[cfg(target_os = "linux")]
+    {
+        linux_layout::apply_linux_layout(app, topbar_r, browser_r, studio_r);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let app_c = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(wv) = app_c.get_webview("topbar") {
+                let _ = wv.set_bounds(topbar_r);
+            }
+            if let Some(wv) = app_c.get_webview("browser") {
+                let _ = wv.set_bounds(browser_r);
+            }
+            if let Some(wv) = app_c.get_webview("studio") {
+                let _ = wv.set_bounds(studio_r);
+            }
+        });
+    }
 }
 
 pub async fn sync_adblock_to_browser(app: &AppHandle, state: &AppState) {

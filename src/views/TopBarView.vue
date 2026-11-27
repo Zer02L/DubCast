@@ -366,7 +366,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <header class="h-[68px] w-full shrink-0 bg-panel flex flex-col select-none">
+  <header class="h-[68px] w-full shrink-0 bg-panel flex flex-col select-none overflow-hidden">
     <!-- Row 1: Browser tabs + inline error + session status + layout mode -->
     <div class="h-[30px] bg-canvas border-b border-subtle px-2 flex items-center justify-between gap-2">
       <div class="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto">

@@ -137,3 +137,20 @@
         assert!(script.contains("/adblock-event?token=test-token"));
         assert!(script.contains("adPaths"));
     }
+
+    #[test]
+    fn injected_script_avoids_full_dom_thrashing_and_formats_json_reports() {
+        let bridge = BridgeInfo {
+            port: 17823,
+            token: "test-token".to_string(),
+        };
+        let state = AdblockState::new(&AdblockConfig::default());
+        let script = state.build_injected_script(&bridge);
+        assert!(script.contains("WeakSet"));
+        assert!(!script.contains("dataset.dubcastAdChecked"));
+        assert!(!script.contains("dataset.dubcastChecked"));
+        assert!(!script.contains("querySelectorAll('body *')"));
+        assert!(!script.contains(".innerText"));
+        assert!(script.contains("pendingRoots"));
+        assert!(script.contains("JSON.stringify({ url: cleanUrl, kind: cleanKind })"));
+    }

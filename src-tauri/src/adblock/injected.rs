@@ -29,6 +29,7 @@ impl AdblockState {
   let cfg = {cfg_json};
   const telemetryUrl = {telemetry_url_json};
   const reportUrl = {adblock_event_url_json};
+  const nativeFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
 
   const isWhitelisted = () => {{
     try {{
@@ -48,11 +49,38 @@ impl AdblockState {
     }} catch (_) {{ return false; }}
   }};
 
+  const recentReports = new Map();
+  let reportWindowStart = 0;
+  let reportWindowCount = 0;
+
   const reportBlocked = (url, kind) => {{
+    if (!nativeFetch || !reportUrl) return;
+    const cleanUrl = String(url || '').slice(0, 300);
+    if (!cleanUrl) return;
+    const cleanKind = String(kind || 'network');
+    const now = Date.now();
+    const dedupKey = cleanKind + '|' + cleanUrl;
+    const prevTs = recentReports.get(dedupKey);
+    if (prevTs !== undefined && (now - prevTs) < 5000) return;
+    if (recentReports.size >= 128) {{
+      const oldestKey = recentReports.keys().next().value;
+      if (oldestKey !== undefined) recentReports.delete(oldestKey);
+    }}
+    recentReports.set(dedupKey, now);
+
+    if (now - reportWindowStart >= 1000) {{
+      reportWindowStart = now;
+      reportWindowCount = 0;
+    }}
+    if (reportWindowCount >= 15) return;
+    reportWindowCount += 1;
+
     try {{
-      fetch(reportUrl + '&kind=' + encodeURIComponent(kind || 'network') +
-            '&url=' + encodeURIComponent(String(url || '').slice(0, 300)),
-            {{ method: 'POST', keepalive: true }}).catch(() => {{}});
+      nativeFetch(reportUrl, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'text/plain;charset=UTF-8' }},
+        body: JSON.stringify({{ url: cleanUrl, kind: cleanKind }})
+      }}).catch(() => {{}});
     }} catch (_) {{}}
   }};
 
@@ -92,8 +120,7 @@ impl AdblockState {
   }}, true);
 
   // 2. Fetch & XHR ad request blocking
-  if (typeof window.fetch === 'function') {{
-    const origFetch = window.fetch;
+  if (nativeFetch) {{
     window.fetch = function(input, init) {{
       try {{
         const reqUrl = typeof input === 'string' ? input : (input && input.url) || '';
@@ -101,7 +128,7 @@ impl AdblockState {
           return Promise.resolve(new Response('', {{ status: 204, statusText: 'Blocked by DubCast' }}));
         }}
       }} catch (_) {{}}
-      return origFetch.apply(this, arguments);
+      return nativeFetch.apply(window, arguments);
     }};
   }}
 
@@ -141,78 +168,192 @@ impl AdblockState {
   // AnimeGO injects banner containers with generic "ad"/"banner" class names.
   // Match whole tokens so "download", "badge", "fade" etc. are not affected.
   const AD_NODE_RE = /(^|[\s_\-])(ad|ads|advert|advertisement|banner|promo|popunder|clickunder|reklam|rek)([\s_\-]|$)/i;
-  const hideAdNodes = () => {{
+  let checkedAdNodes = new WeakSet();
+  let checkedOverlayNodes = new WeakSet();
+
+  const collectUniqueRoots = (roots) => {{
+    if (!roots || !roots.length) return [];
+    const unique = [];
+    const seen = new Set();
+    for (let i = 0; i < roots.length; i += 1) {{
+      const node = roots[i];
+      if (!node || node.nodeType !== 1 || !node.isConnected) continue;
+      if (node === document.body || node === document.documentElement) {{
+        return document.body ? [document.body] : [];
+      }}
+      if (!seen.has(node)) {{
+        seen.add(node);
+        unique.push(node);
+        if (unique.length > 60) {{
+          return document.body ? [document.body] : [];
+        }}
+      }}
+    }}
+    return unique;
+  }};
+
+  const hideAdNodes = (roots) => {{
     if (!cfg.enabled || !cfg.banners || isWhitelisted()) return;
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 720;
-    document.querySelectorAll('body *').forEach((el) => {{
-      if (el.dataset && el.dataset.dubcastAdChecked) return;
-      if (el.dataset) el.dataset.dubcastAdChecked = '1';
+    const candidates = [];
+    const consider = (el) => {{
+      if (!el || checkedAdNodes.has(el)) return;
+      checkedAdNodes.add(el);
       if (!el.style) return;
+      const tag = el.tagName;
+      if (tag === 'VIDEO' || tag === 'BODY' || tag === 'HTML') return;
       const cls = typeof el.className === 'string' ? el.className : '';
       const id = el.id || '';
       if (!AD_NODE_RE.test(cls) && !AD_NODE_RE.test(id)) return;
-      if (el.tagName === 'VIDEO' || el.querySelector('video')) return;
-      const r = el.getBoundingClientRect();
-      if (r.width * r.height > vw * vh * 0.9) return;
-      el.style.setProperty('display', 'none', 'important');
-      reportBlocked('cosmetic:' + (id || cls).slice(0, 80), 'cosmetic');
-    }});
+      if (el.querySelector && el.querySelector('video')) return;
+      candidates.push({{ el, label: (id || cls).slice(0, 80) }});
+    }};
+
+    for (let i = 0; i < roots.length; i += 1) {{
+      const root = roots[i];
+      consider(root);
+      if (root.querySelectorAll) {{
+        const list = root.querySelectorAll('[class], [id]');
+        for (let j = 0; j < list.length; j += 1) {{
+          consider(list[j]);
+        }}
+      }}
+    }}
+
+    if (!candidates.length) return;
+
+    // Batch all layout reads before applying display:none writes.
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const maxArea = vw * vh * 0.9;
+    const toHide = [];
+    for (let i = 0; i < candidates.length; i += 1) {{
+      const item = candidates[i];
+      const r = item.el.getBoundingClientRect();
+      if (r.width * r.height <= maxArea) {{
+        toHide.push(item);
+      }}
+    }}
+
+    for (let i = 0; i < toHide.length; i += 1) {{
+      const item = toHide[i];
+      item.el.style.setProperty('display', 'none', 'important');
+      reportBlocked('cosmetic:' + item.label, 'cosmetic');
+    }}
   }};
 
-  const applyCosmetics = () => {{
+  const hideClickHijacks = (roots) => {{
+    if (!cfg.enabled || !cfg.popups || isWhitelisted()) return;
+    const candidates = [];
+    const consider = (el) => {{
+      if (!el || checkedOverlayNodes.has(el)) return;
+      checkedOverlayNodes.add(el);
+      if (!el.style) return;
+      const tag = el.tagName;
+      if (tag !== 'DIV' && tag !== 'A') return;
+      if ((el.textContent || '').trim().length >= 40) return;
+      if (el.querySelector && el.querySelector('video, iframe')) return;
+      candidates.push(el);
+    }};
+
+    for (let i = 0; i < roots.length; i += 1) {{
+      const root = roots[i];
+      consider(root);
+      if (root.querySelectorAll) {{
+        const list = root.querySelectorAll('div, a');
+        for (let j = 0; j < list.length; j += 1) {{
+          consider(list[j]);
+        }}
+      }}
+    }}
+
+    if (!candidates.length) return;
+
+    // Batch getComputedStyle and getBoundingClientRect reads before style writes.
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const minW = vw * 0.75;
+    const minH = vh * 0.75;
+    const toHide = [];
+    for (let i = 0; i < candidates.length; i += 1) {{
+      const el = candidates[i];
+      const st = getComputedStyle(el);
+      const z = parseInt(st.zIndex || '0', 10);
+      if ((st.position === 'fixed' || st.position === 'absolute') && z >= 999) {{
+        const transparent = parseFloat(st.opacity || '1') < 0.25 || st.backgroundColor === 'rgba(0, 0, 0, 0)';
+        if (transparent) {{
+          const r = el.getBoundingClientRect();
+          if (r.width >= minW && r.height >= minH) {{
+            toHide.push(el);
+          }}
+        }}
+      }}
+    }}
+
+    for (let i = 0; i < toHide.length; i += 1) {{
+      toHide[i].style.setProperty('display', 'none', 'important');
+    }}
+  }};
+
+  const applyCosmetics = (roots) => {{
     const existing = document.getElementById(STYLE_ID);
-    if (!cfg.enabled || !cfg.banners || isWhitelisted()) {{
+    if (!cfg.enabled || isWhitelisted()) {{
       if (existing) existing.remove();
       return;
     }}
-    if (!existing && document.head) {{
+    if (!cfg.banners) {{
+      if (existing) existing.remove();
+    }} else if (!existing && document.head) {{
       const st = document.createElement('style');
       st.id = STYLE_ID;
       st.textContent = COSMETIC_CSS;
       document.head.appendChild(st);
     }}
-    hideAdNodes();
-    if (!cfg.popups) return;
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 720;
-    document.querySelectorAll('div, a').forEach((el) => {{
-      if (el.dataset && el.dataset.dubcastChecked) return;
-      const st = getComputedStyle(el);
-      const z = parseInt(st.zIndex || '0', 10);
-      if ((st.position === 'fixed' || st.position === 'absolute') && z >= 999) {{
-        const r = el.getBoundingClientRect();
-        const coversScreen = r.width >= vw * 0.75 && r.height >= vh * 0.75;
-        const hasVideo = el.querySelector('video, iframe');
-        const txtLen = (el.innerText || '').trim().length;
-        if (coversScreen && !hasVideo && txtLen < 40 && (parseFloat(st.opacity || '1') < 0.25 || st.backgroundColor === 'rgba(0, 0, 0, 0)')) {{
-          el.style.setProperty('display', 'none', 'important');
-        }}
-      }}
-      if (el.dataset) el.dataset.dubcastChecked = '1';
-    }});
+
+    const effectiveRoots = roots
+      ? collectUniqueRoots(roots)
+      : (document.body ? [document.body] : []);
+    if (!effectiveRoots.length) return;
+
+    if (cfg.banners) hideAdNodes(effectiveRoots);
+    if (cfg.popups) hideClickHijacks(effectiveRoots);
   }};
 
   window.__dubcastSetAdblockConfig = (next) => {{
     cfg = Object.assign(cfg, next || {{}});
+    checkedAdNodes = new WeakSet();
+    checkedOverlayNodes = new WeakSet();
     applyCosmetics();
   }};
 
   // 4. Video sync + ducking bridge
   let ducked = false;
   let savedVolume = null;
+  let telemetryInFlight = false;
+  let lastTelemetryKey = '';
+  let lastTelemetryAt = 0;
 
   const findPrimaryVideo = () => {{
-    const list = Array.from(document.querySelectorAll('video'));
-    if (!list.length) return null;
-    return list.sort((a, b) => {{
-      const ra = a.getBoundingClientRect();
-      const rb = b.getBoundingClientRect();
-      return (rb.width * rb.height) - (ra.width * ra.height);
-    }})[0];
+    const list = document.querySelectorAll('video');
+    const len = list.length;
+    if (len === 0) return null;
+    if (len === 1) return list[0];
+    let best = list[0];
+    let bestArea = -1;
+    for (let i = 0; i < len; i += 1) {{
+      const el = list[i];
+      const r = el.getBoundingClientRect();
+      const area = r.width * r.height;
+      if (area > bestArea) {{
+        bestArea = area;
+        best = el;
+      }}
+    }}
+    return best;
   }};
 
-  const sendTelemetry = () => {{
+  const sendTelemetry = (force = false) => {{
+    if (!nativeFetch || !telemetryUrl) return;
+    if (telemetryInFlight && !force) return;
     const v = findPrimaryVideo();
     const payload = v ? {{
       hasVideo: true,
@@ -235,14 +376,35 @@ impl AdblockState {
       pageTitle: document.title || '',
       ducked
     }};
+
+    const key = [
+      payload.hasVideo ? 1 : 0,
+      Math.round(payload.currentTime * 10),
+      Math.round(payload.duration * 10),
+      payload.paused ? 1 : 0,
+      payload.playbackRate,
+      payload.muted ? 1 : 0,
+      Math.round(payload.volume * 100),
+      payload.pageTitle,
+      payload.ducked ? 1 : 0
+    ].join('|');
+    const now = Date.now();
+    if (!force && key === lastTelemetryKey && (now - lastTelemetryAt) < 5000) return;
+
+    lastTelemetryKey = key;
+    lastTelemetryAt = now;
+    telemetryInFlight = true;
     try {{
-      fetch(telemetryUrl, {{
+      nativeFetch(telemetryUrl, {{
         method: 'POST',
         headers: {{ 'Content-Type': 'text/plain;charset=UTF-8' }},
-        body: JSON.stringify(payload),
-        keepalive: true
-      }}).catch(() => {{}});
-    }} catch (_) {{}}
+        body: JSON.stringify(payload)
+      }}).catch(() => {{}}).finally(() => {{
+        telemetryInFlight = false;
+      }});
+    }} catch (_) {{
+      telemetryInFlight = false;
+    }}
   }};
 
   window.__dubcastVideo = {{
@@ -272,19 +434,48 @@ impl AdblockState {
           ducked = false;
         }}
       }}
-      sendTelemetry();
+      sendTelemetry(true);
       return true;
     }}
   }};
 
   const boot = () => {{
     applyCosmetics();
-    sendTelemetry();
-    const obs = new MutationObserver(() => applyCosmetics());
+    sendTelemetry(true);
+
+    const pendingRoots = new Set();
+    let flushTimer = null;
+    const scheduleFlush = () => {{
+      if (flushTimer !== null) return;
+      flushTimer = setTimeout(() => {{
+        flushTimer = null;
+        if (!pendingRoots.size) return;
+        const batch = Array.from(pendingRoots);
+        pendingRoots.clear();
+        applyCosmetics(batch);
+      }}, 180);
+    }};
+
+    const obs = new MutationObserver((records) => {{
+      for (let i = 0; i < records.length; i += 1) {{
+        const added = records[i].addedNodes;
+        for (let j = 0; j < added.length; j += 1) {{
+          const node = added[j];
+          if (node && node.nodeType === 1 && node.id !== STYLE_ID) {{
+            pendingRoots.add(node);
+          }}
+        }}
+      }}
+      if (pendingRoots.size > 80) {{
+        pendingRoots.clear();
+        if (document.body) pendingRoots.add(document.body);
+      }}
+      if (pendingRoots.size > 0) scheduleFlush();
+    }});
     if (document.documentElement) {{
       obs.observe(document.documentElement, {{ childList: true, subtree: true }});
     }}
-    setInterval(sendTelemetry, 400);
+    setInterval(() => sendTelemetry(false), 400);
   }};
 
   if (document.readyState === 'loading') {{

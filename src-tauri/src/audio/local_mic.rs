@@ -43,18 +43,18 @@ impl LocalMicManager {
             .default_input_device()
             .and_then(|d| d.name().ok());
 
-        let Ok(devices) = host.input_devices() else {
-            return Vec::new();
-        };
-
-        let mut out = Vec::new();
-        for dev in devices {
-            if let Ok(name) = dev.name() {
+        let mut seen = std::collections::HashSet::new();
+        capture_devices(&host)
+            .into_iter()
+            .filter_map(|(device, _)| {
+                let name = device.name().ok()?;
+                if !seen.insert(name.clone()) {
+                    return None;
+                }
                 let is_default = default_name.as_deref() == Some(name.as_str());
-                out.push(AudioInputDevice { name, is_default });
-            }
-        }
-        out
+                Some(AudioInputDevice { name, is_default })
+            })
+            .collect()
     }
 
     pub fn status(&self) -> LocalMicStatus {
@@ -69,25 +69,30 @@ impl LocalMicManager {
         self.stop();
 
         let host = cpal::default_host();
-        let device = if let Some(ref target) = requested_name {
-            host.input_devices()
-                .map_err(|e| format!("Не удалось получить список микрофонов: {e}"))?
-                .find(|d| d.name().ok().as_deref() == Some(target.as_str()))
-                .ok_or_else(|| format!("Микрофон '{target}' не найден"))?
-        } else {
-            host.default_input_device()
-                .ok_or_else(|| "Системный микрофон по умолчанию не найден".to_string())?
-        };
+        let mut candidates = capture_devices(&host);
 
-        let dev_name = device.name().unwrap_or_else(|_| "Микрофон".to_string());
-        let supported = device
-            .default_input_config()
-            .map_err(|e| format!("Ошибка конфигурации микрофона: {e}"))?;
+        // Prefer an explicitly requested device, otherwise the system default.
+        // A broken `default` PCM simply won't be among the candidates, so the
+        // next working capture device takes over instead of failing the start.
+        let default_name = host.default_input_device().and_then(|d| d.name().ok());
+        let preferred = requested_name.clone().or(default_name);
+        if let Some(ref target) = preferred {
+            if let Some(pos) = candidates
+                .iter()
+                .position(|(d, _)| d.name().ok().as_deref() == Some(target.as_str()))
+            {
+                let picked = candidates.remove(pos);
+                candidates.insert(0, picked);
+            } else if requested_name.is_some() {
+                return Err(format!(
+                    "Микрофон '{target}' не найден или не поддерживает захват"
+                ));
+            }
+        }
 
-        let sample_format = supported.sample_format();
-        let config: StreamConfig = supported.into();
-        let channels = config.channels.max(1) as usize;
-        let in_rate = config.sample_rate.0.max(8_000);
+        if candidates.is_empty() {
+            return Err("Не найден ни один рабочий микрофон".to_string());
+        }
 
         if let Ok(mut q) = self.queue.lock() {
             q.clear();
@@ -96,85 +101,106 @@ impl LocalMicManager {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
         let queue_clone = Arc::clone(&self.queue);
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String, String>>();
 
         let handle = std::thread::spawn(move || {
             let err_fn = |err| {
                 eprintln!("[dubcast-mic] stream error: {err}");
             };
+            let mut last_error: Option<String> = None;
 
-            let push_mono = {
-                let q_ref = Arc::clone(&queue_clone);
-                move |mono_samples: &[f32]| {
-                    let resampled = resample_linear_i16(mono_samples, in_rate, SAMPLE_RATE);
-                    if let Ok(mut q) = q_ref.lock() {
-                        for s in resampled {
-                            if q.len() >= MAX_QUEUE_SAMPLES {
-                                q.pop_front();
+            // Try candidates in order until one actually opens and starts.
+            for (device, supported) in candidates {
+                let sample_format = supported.sample_format();
+                let config: StreamConfig = supported.into();
+                let channels = config.channels.max(1) as usize;
+                let in_rate = config.sample_rate.0.max(8_000);
+                let device_name = device
+                    .name()
+                    .unwrap_or_else(|_| "микрофон".to_string());
+
+                let push_mono = {
+                    let q_ref = Arc::clone(&queue_clone);
+                    move |mono_samples: &[f32]| {
+                        let resampled = resample_linear_i16(mono_samples, in_rate, SAMPLE_RATE);
+                        if let Ok(mut q) = q_ref.lock() {
+                            for s in resampled {
+                                if q.len() >= MAX_QUEUE_SAMPLES {
+                                    q.pop_front();
+                                }
+                                q.push_back(s);
                             }
-                            q.push_back(s);
                         }
                     }
-                }
-            };
+                };
 
-            let stream_res = match sample_format {
-                SampleFormat::F32 => device.build_input_stream(
-                    &config,
-                    move |data: &[f32], _| {
-                        let mono = downmix_f32(data, channels);
-                        push_mono(&mono);
-                    },
-                    err_fn,
-                    None,
-                ),
-                SampleFormat::I16 => device.build_input_stream(
-                    &config,
-                    move |data: &[i16], _| {
-                        let mono = downmix_i16_to_f32(data, channels);
-                        push_mono(&mono);
-                    },
-                    err_fn,
-                    None,
-                ),
-                SampleFormat::U16 => device.build_input_stream(
-                    &config,
-                    move |data: &[u16], _| {
-                        let mono = downmix_u16_to_f32(data, channels);
-                        push_mono(&mono);
-                    },
-                    err_fn,
-                    None,
-                ),
-                other => {
-                    let _ = ready_tx.send(Err(format!("Неподдерживаемый формат аудио: {other:?}")));
-                    return;
-                }
-            };
+                let stream_res = match sample_format {
+                    SampleFormat::F32 => device.build_input_stream(
+                        &config,
+                        move |data: &[f32], _| {
+                            let mono = downmix_f32(data, channels);
+                            push_mono(&mono);
+                        },
+                        err_fn,
+                        None,
+                    ),
+                    SampleFormat::I16 => device.build_input_stream(
+                        &config,
+                        move |data: &[i16], _| {
+                            let mono = downmix_i16_to_f32(data, channels);
+                            push_mono(&mono);
+                        },
+                        err_fn,
+                        None,
+                    ),
+                    SampleFormat::U16 => device.build_input_stream(
+                        &config,
+                        move |data: &[u16], _| {
+                            let mono = downmix_u16_to_f32(data, channels);
+                            push_mono(&mono);
+                        },
+                        err_fn,
+                        None,
+                    ),
+                    other => {
+                        last_error = Some(format!("Неподдерживаемый формат аудио: {other:?}"));
+                        continue;
+                    }
+                };
 
-            let stream = match stream_res {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(format!("Не удалось открыть поток микрофона: {e}")));
-                    return;
-                }
-            };
+                let stream = match stream_res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        last_error = Some(format!(
+                            "Не удалось открыть поток микрофона '{device_name}': {e}"
+                        ));
+                        continue;
+                    }
+                };
 
-            if let Err(e) = stream.play() {
-                let _ = ready_tx.send(Err(format!("Не удалось запустить захват микрофона: {e}")));
+                if let Err(e) = stream.play() {
+                    last_error = Some(format!(
+                        "Не удалось запустить захват микрофона '{device_name}': {e}"
+                    ));
+                    continue;
+                }
+
+                let _ = ready_tx.send(Ok(device_name));
+                while !stop_clone.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
                 return;
             }
 
-            let _ = ready_tx.send(Ok(()));
-            while !stop_clone.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(30));
-            }
+            let _ = ready_tx.send(Err(last_error.unwrap_or_else(|| {
+                "Не удалось запустить ни один микрофон".to_string()
+            })));
         });
 
         match ready_rx.recv() {
-            Ok(Ok(())) => {
+            Ok(Ok(device_name)) => {
                 *self.active.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                *self.device_name.lock().unwrap_or_else(|e| e.into_inner()) = Some(dev_name);
+                *self.device_name.lock().unwrap_or_else(|e| e.into_inner()) = Some(device_name);
                 *self.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *self.stop_flag.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop_flag);
                 *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -225,6 +251,26 @@ impl LocalMicManager {
         }
         Some(frame)
     }
+}
+
+/// Keep only ALSA/cpal devices that expose a real capture configuration.
+///
+/// cpal's ALSA backend probes every hinted PCM in both directions, so the raw
+/// `input_devices()` list also contains playback-only and virtual entries
+/// (`dmix`, `surround*`, HDMI outputs). Asking for `default_input_config`
+/// discards them before they reach the UI or the stream builder.
+fn capture_devices(host: &cpal::Host) -> Vec<(cpal::Device, cpal::SupportedStreamConfig)> {
+    let Ok(devices) = host.input_devices() else {
+        return Vec::new();
+    };
+    devices
+        .filter_map(|device| {
+            device
+                .default_input_config()
+                .ok()
+                .map(|config| (device, config))
+        })
+        .collect()
 }
 
 fn downmix_f32(data: &[f32], channels: usize) -> Vec<f32> {

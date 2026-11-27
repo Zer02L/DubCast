@@ -6,7 +6,7 @@ Main multi-webview window layout manager, browser tab/history state machine, nav
 
 ## Ownership
 
-- Owns `mod.rs`, `tabs.rs`, `webkit_filter.rs`.
+- Owns `mod.rs`, `linux_layout.rs`, `tabs.rs`, `webkit_filter.rs`.
 
 ## Local Contracts
 
@@ -16,6 +16,7 @@ Main multi-webview window layout manager, browser tab/history state machine, nav
   - `Theater`: studio width `56.0`
   - `Wide`: studio width `clamp(w * 0.60, 520, max(520, w - 320))`
   - Browser width: `max(320, w - studio_w)`
+- `linux_layout.rs`: on Linux (`#[cfg(target_os = "linux")]`), `wry` ignores `set_bounds` inside Tauri's `default_vbox`, so `apply_linux_layout` reparents the WebKit2GTK widgets into `default_vbox` -> `topbar` (`68px` fixed top slot) + horizontal `gtk::Paned` (`#dubcast-body-paned` with dark 3px separator, `browser` in `pack1`, `studio` in `pack2`) and skips redundant repacks/position updates when unchanged; non-Linux is a no-op stub and uses `wv.set_bounds`. `WindowEvent::Resized` coalesces layout updates over a 32ms debounce window.
 - `navigate_browser_to` supports `"dubcast://start"` to navigate the active tab back to `bridge.start_url()` and normalizes external URLs.
 - `browser` webview hooks:
   - `.initialization_script(injected_js)` installs the adblock + video telemetry script.
@@ -23,7 +24,7 @@ Main multi-webview window layout manager, browser tab/history state machine, nav
   - `.on_new_window(...)`: checks `adblock.check_url(..., "document", true)` and always returns `NewWindowResponse::Deny` (allowed links open in a new DubCast tab via `open_tab_with_url`).
 - `tabs.rs`: logical multi-tab model over a single `browser` webview, with per-tab `history_back`/`history_forward` stacks, `open_local_video_file` registration into `AppState.local_videos`, URL normalization (`https://` default), and last-tab close resetting to the start page. Emits `browser:tabs_updated`.
 - Live browser updates: `sync_adblock_to_browser` calls `window.__dubcastSetAdblockConfig(...)` and reapplies the WebKit content filter; `eval_video_control` calls `window.__dubcastVideo.control(action, value)`.
-- `webkit_filter.rs`: Linux-only (`#[cfg(target_os = "linux")]`) `webkit2gtk-sys` / `glib` / `gio` FFI compiling and attaching filter `dubcast-adblock` under `<cache_dir>/dubcast/webkit-filters` (`"[]"` calls `remove_all_filters()`); non-Linux is a no-op stub.
+- `webkit_filter.rs`: Linux-only (`#[cfg(target_os = "linux")]`) `webkit2gtk-sys` / `glib` / `gio` FFI compiling and attaching filter `dubcast-adblock` under `<cache_dir>/dubcast/webkit-filters` (`"[]"` calls `remove_all_filters()`), plus `install_web_process_recovery` connecting `web-process-terminated` to deferred `reload()` via `glib::idle_add_local_once` with a 30s/2-crash loop guard rendering a Russian recovery page; non-Linux functions are no-op stubs.
 
 ## Work Guidance
 
