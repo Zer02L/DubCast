@@ -26,6 +26,32 @@ impl AdblockState {
   if (window.__dubcastInjected) return;
   window.__dubcastInjected = true;
 
+  // WebKitGTK 2.54 aborts in FrameRenderer::graphicsLayerFactory() when a page
+  // calls document.startViewTransition() inside a reparented multi-webview
+  // window. Keep the API shape but apply the DOM update synchronously so sites
+  // keep working without crashing the WebProcess.
+  try {{
+    Object.defineProperty(Document.prototype, 'startViewTransition', {{
+      configurable: false,
+      writable: false,
+      value: function (updateCallback) {{
+        let markUpdated;
+        const updateCallbackDone = new Promise((resolve) => {{ markUpdated = resolve; }});
+        try {{
+          const result = typeof updateCallback === 'function' ? updateCallback() : undefined;
+          Promise.resolve(result).then(markUpdated, markUpdated);
+        }} catch (_) {{
+          markUpdated();
+        }}
+        return {{
+          ready: Promise.resolve(),
+          updateCallbackDone,
+          finished: updateCallbackDone.then(() => {{}})
+        }};
+      }}
+    }});
+  }} catch (_) {{}}
+
   let cfg = {cfg_json};
   const telemetryUrl = {telemetry_url_json};
   const reportUrl = {adblock_event_url_json};

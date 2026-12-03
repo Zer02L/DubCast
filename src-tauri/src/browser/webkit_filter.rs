@@ -112,13 +112,17 @@ fn escape_html(input: &str) -> String {
 pub(super) fn install_web_process_recovery(webview: &Webview) {
     let _ = webview.with_webview(|platform_wv| {
         use std::cell::RefCell;
+        use std::collections::HashMap;
         use std::time::{Duration, Instant};
 
         use glib::object::ObjectExt;
         use webkit2gtk::{WebProcessTerminationReason, WebViewExt};
 
         let wk_view = platform_wv.inner();
-        let crash_times: RefCell<Vec<Instant>> = RefCell::new(Vec::new());
+        // Count crashes per page: a global 30s window let pages that crash
+        // more slowly reload forever, while counting every page together could
+        // trip the guard on unrelated tabs.
+        let crash_counts: RefCell<HashMap<String, (Instant, usize)>> = RefCell::new(HashMap::new());
 
         wk_view.connect_web_process_terminated(move |wv, reason| {
             if matches!(reason, WebProcessTerminationReason::TerminatedByApi) {
@@ -127,15 +131,16 @@ pub(super) fn install_web_process_recovery(webview: &Webview) {
             eprintln!("[dubcast-browser] WebKitWebProcess terminated: {reason:?}");
 
             let now = Instant::now();
+            let last_uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
             let recent_crashes = {
-                let mut times = crash_times.borrow_mut();
-                times.retain(|t| now.duration_since(*t) <= Duration::from_secs(30));
-                times.push(now);
-                times.len()
+                let mut counts = crash_counts.borrow_mut();
+                counts.retain(|_, (first, _)| now.duration_since(*first) <= Duration::from_secs(300));
+                let entry = counts.entry(last_uri.clone()).or_insert((now, 0));
+                entry.1 += 1;
+                entry.1
             };
 
             let weak = wv.downgrade();
-            let last_uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
 
             glib::idle_add_local_once(move || {
                 let Some(view) = weak.upgrade() else {

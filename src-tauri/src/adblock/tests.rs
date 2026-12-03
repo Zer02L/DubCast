@@ -154,3 +154,16 @@
         assert!(script.contains("pendingRoots"));
         assert!(script.contains("JSON.stringify({ url: cleanUrl, kind: cleanKind })"));
     }
+
+    #[test]
+    fn injected_script_guards_webkit_view_transition_crash() {
+        let bridge = BridgeInfo {
+            port: 17823,
+            token: "test-token".to_string(),
+        };
+        let state = AdblockState::new(&AdblockConfig::default());
+        let script = state.build_injected_script(&bridge);
+        assert!(script.contains("startViewTransition"));
+        assert!(script.contains("Object.defineProperty(Document.prototype, 'startViewTransition'"));
+        assert!(script.contains("updateCallbackDone"));
+    }
